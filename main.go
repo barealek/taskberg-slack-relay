@@ -92,7 +92,7 @@ func handleEvent(event string, ticket taskbergTicket) {
 
 	if content != "" {
 		if err := postToSlack(config.SlackWebhook, content); err != nil {
-			log.Printf("failed to post %s to Slack: %v", event, err)
+			log.Printf("failed to post %s to Slack", event)
 		}
 	}
 }
