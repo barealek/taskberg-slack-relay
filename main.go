@@ -1,0 +1,197 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+)
+
+const (
+	maxBodyBytes     = 1 << 20 // 1 MiB
+	maxTimestampSkew = 300 * time.Second
+)
+
+// verifySignature checks X-Taskberg-Signature against
+// "sha256=" + hex(hmac_sha256(secret, "<timestamp>." + rawBody)),
+// rejecting timestamps more than maxTimestampSkew from now.
+func verifySignature(secret string, h http.Header, raw []byte) bool {
+	timestamp := h.Get("X-Taskberg-Timestamp")
+	signature := h.Get("X-Taskberg-Signature")
+	if timestamp == "" || signature == "" {
+		return false
+	}
+
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return false
+	}
+	skew := time.Since(time.Unix(ts, 0))
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > maxTimestampSkew {
+		return false
+	}
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp + "."))
+	mac.Write(raw)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+
+	return hmac.Equal([]byte(expected), []byte(signature))
+}
+
+type Config struct {
+	WebhookSecretKey string
+	SlackWebhook     *url.URL
+}
+
+type taskbergTicket struct {
+	ID       string            `json:"id"`
+	Key      string            `json:"key"`
+	Title    string            `json:"title"`
+	URL      string            `json:"url"`
+	State    map[string]string `json:"state"`
+	Reporter map[string]string `json:"reporter"`
+}
+
+type taskbergEventBody struct {
+	Event  string         `json:"event"`
+	Ticket taskbergTicket `json:"ticket"`
+}
+
+var config Config
+
+func handleEvent(event string, ticket taskbergTicket) {
+	var content string
+	switch event {
+	case "ticket.created":
+		content = fmt.Sprintf("%s has opened a new IT Helpdesk Ticket: [%s](%s)", ticket.Reporter["name"], ticket.Title, ticket.URL)
+	}
+
+	if content != "" {
+		postToSlack(config.SlackWebhook, content)
+	}
+
+}
+
+func main() {
+	config = Config{}
+	if v := os.Getenv("WEBHOOK_SECRET_KEY"); v != "" {
+		config.WebhookSecretKey = v
+	} else {
+		panic("WEBHOOK_SECRET_KEY isn't set")
+	}
+
+	if v := os.Getenv("SLACK_WEBHOOK"); v != "" {
+		url, err := url.Parse(v)
+		if err != nil {
+			panic(err)
+		}
+		config.SlackWebhook = url
+	} else {
+		panic("SLACK_WEBHOOK isn't set")
+	}
+
+	r := http.NewServeMux()
+	r.HandleFunc("POST /taskberg", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !verifySignature(config.WebhookSecretKey, r.Header, raw) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		body := &taskbergEventBody{}
+		if err := json.Unmarshal(raw, body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{
+				"error": "could not decode body",
+			})
+			return
+		}
+		fmt.Printf("body: %v\n", body)
+
+		w.WriteHeader(200)
+		w.Write([]byte("ok"))
+		http.NewResponseController(w).Flush()
+
+		go handleEvent(body.Event, body.Ticket)
+	})
+
+	addr := os.Getenv("ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("listening on %s", addr)
+		errCh <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		log.Fatalf("server failed: %v", err)
+	case <-ctx.Done():
+		stop() // a second signal kills the process immediately
+	}
+
+	log.Println("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("graceful shutdown failed: %v", err)
+	}
+}
+
+func postToSlack(u *url.URL, txt string) error {
+	cl := http.DefaultClient
+	body := struct {
+		Text string `json:"text"`
+	}{Text: txt}
+	jsonBody, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+
+	r, err := http.NewRequest("POST", u.String(), bytes.NewReader(jsonBody))
+	if err != nil {
+		return err
+	}
+	r.Header.Add("Content-Type", "application/json")
+
+	res, err := cl.Do(r)
+	if err != nil {
+		return err
+	}
+	if res.StatusCode != 200 {
+		return errors.New("Non-200 status code from Slack: " + res.Status)
+	}
+	return nil
+}
