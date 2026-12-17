@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -74,7 +75,13 @@ type taskbergEventBody struct {
 	Ticket taskbergTicket `json:"ticket"`
 }
 
-var config Config
+var (
+	config Config
+	// inflight tracks background Slack deliveries so shutdown can wait for them.
+	inflight sync.WaitGroup
+	// slackClient has a timeout so a hung Slack call can't block shutdown forever.
+	slackClient = &http.Client{Timeout: 10 * time.Second}
+)
 
 func handleEvent(event string, ticket taskbergTicket) {
 	var content string
@@ -84,9 +91,10 @@ func handleEvent(event string, ticket taskbergTicket) {
 	}
 
 	if content != "" {
-		postToSlack(config.SlackWebhook, content)
+		if err := postToSlack(config.SlackWebhook, content); err != nil {
+			log.Printf("failed to post %s to Slack: %v", event, err)
+		}
 	}
-
 }
 
 func main() {
@@ -127,13 +135,12 @@ func main() {
 			})
 			return
 		}
-		fmt.Printf("body: %v\n", body)
+		log.Printf("received event %q", body.Event)
 
 		w.WriteHeader(200)
 		w.Write([]byte("ok"))
-		http.NewResponseController(w).Flush()
 
-		go handleEvent(body.Event, body.Ticket)
+		inflight.Go(func() { handleEvent(body.Event, body.Ticket) })
 	})
 
 	addr := os.Getenv("ADDR")
@@ -168,10 +175,22 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
 	}
+
+	// Shutdown has returned, so no handler can start new work; wait for the
+	// Slack deliveries already running, bounded by the same deadline.
+	done := make(chan struct{})
+	go func() {
+		inflight.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-shutdownCtx.Done():
+		log.Println("timed out waiting for in-flight Slack deliveries")
+	}
 }
 
 func postToSlack(u *url.URL, txt string) error {
-	cl := http.DefaultClient
 	body := struct {
 		Text string `json:"text"`
 	}{Text: txt}
@@ -186,10 +205,11 @@ func postToSlack(u *url.URL, txt string) error {
 	}
 	r.Header.Add("Content-Type", "application/json")
 
-	res, err := cl.Do(r)
+	res, err := slackClient.Do(r)
 	if err != nil {
 		return err
 	}
+	defer res.Body.Close()
 	if res.StatusCode != 200 {
 		return errors.New("Non-200 status code from Slack: " + res.Status)
 	}
