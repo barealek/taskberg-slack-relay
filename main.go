@@ -116,7 +116,7 @@ func main() {
 	}
 
 	r := http.NewServeMux()
-	r.HandleFunc("POST /taskberg", func(w http.ResponseWriter, r *http.Request) {
+	r.HandleFunc("POST /", func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
