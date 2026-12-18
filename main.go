@@ -195,8 +195,20 @@ func main() {
 
 func postToSlack(u *url.URL, txt string) error {
 	body := struct {
-		Text string `json:"text"`
-	}{Text: txt}
+		Blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"blocks"`
+	}{
+		Blocks: []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{
+			{
+				Type: "markdown",
+				Text: txt,
+			},
+		}}
 	jsonBody, err := json.Marshal(body)
 	if err != nil {
 		return err
