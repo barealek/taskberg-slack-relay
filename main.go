@@ -87,7 +87,7 @@ func handleEvent(event string, ticket taskbergTicket) {
 	var content string
 	switch event {
 	case "ticket.created":
-		content = fmt.Sprintf("**New ticket from %s**\n[%s](%s) - %s", ticket.Reporter["name"], ticket.URL, ticket.ID, ticket.Title)
+		content = fmt.Sprintf("**New ticket from %s**\n[%s](%s) - %s", ticket.Reporter["name"], ticket.URL, ticket.Key, ticket.Title)
 	}
 
 	if content != "" {
